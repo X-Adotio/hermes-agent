@@ -21,6 +21,15 @@ import re
 import shlex
 import sys
 import signal
+
+# --- XANE CONTEXT IMPORT START ---
+sys.path.insert(0, '/opt/xane/xyra')
+try:
+    from context_fetcher import fetch_xane_context, build_context_block
+    _XANE_CONTEXT_AVAILABLE = True
+except ImportError:
+    _XANE_CONTEXT_AVAILABLE = False
+# --- XANE CONTEXT IMPORT END ---
 import tempfile
 import threading
 import time
@@ -1943,6 +1952,30 @@ class GatewayRunner:
                 qcmd = quick_commands[command]
                 if qcmd.get("type") == "exec":
                     exec_cmd = qcmd.get("command", "")
+                    # --- BEGIN Hermes Path 3 governance gate (STEP 18.8) ---
+                    _hg_d = None
+                    _hg_audit = None
+                    try:
+                        from tools import _gate as _hg_gate, _audit as _hg_audit_mod
+                        _hg_audit = _hg_audit_mod
+                        _hg_d = _hg_gate.decide_quick(command, exec_cmd, "gateway")
+                    except Exception as _hg_exc:
+                        logger.warning("Hermes gate helper import failed, bypassing: %s", _hg_exc)
+                    if _hg_d is not None and not _hg_d["allow"]:
+                        if _hg_audit is not None:
+                            _hg_audit.audit_log(
+                                _hg_d["action_type"], "blocked",
+                                _hg_d["gate_decision_id"],
+                                {**_hg_d["context"],
+                                 "decision": _hg_d["decision"],
+                                 "reason": _hg_d["reason"]},
+                            )
+                        return (
+                            f"🚫 Quick command /{command} blocked by governance.\n"
+                            f"Decision: {_hg_d['decision']}\n"
+                            f"Reason: {_hg_d['reason']}"
+                        )
+                    # --- END Hermes Path 3 governance gate ---
                     if exec_cmd:
                         try:
                             proc = await asyncio.create_subprocess_shell(
@@ -1952,10 +1985,32 @@ class GatewayRunner:
                             )
                             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
                             output = (stdout or stderr).decode().strip()
+                            if _hg_d is not None and _hg_audit is not None:
+                                _hg_audit.audit_log(
+                                    _hg_d["action_type"], "executed",
+                                    _hg_d["gate_decision_id"],
+                                    {**_hg_d["context"], "decision": _hg_d["decision"]},
+                                )
                             return output if output else "Command returned no output."
                         except asyncio.TimeoutError:
+                            if _hg_d is not None and _hg_audit is not None:
+                                _hg_audit.audit_log(
+                                    _hg_d["action_type"], "failed",
+                                    _hg_d["gate_decision_id"],
+                                    {**_hg_d["context"],
+                                     "decision": _hg_d["decision"],
+                                     "error": "timeout"},
+                                )
                             return "Quick command timed out (30s)."
                         except Exception as e:
+                            if _hg_d is not None and _hg_audit is not None:
+                                _hg_audit.audit_log(
+                                    _hg_d["action_type"], "failed",
+                                    _hg_d["gate_decision_id"],
+                                    {**_hg_d["context"],
+                                     "decision": _hg_d["decision"],
+                                     "error": str(e)},
+                                )
                             return f"Quick command error: {e}"
                     else:
                         return f"Quick command '/{command}' has no command defined."
@@ -2072,7 +2127,37 @@ class GatewayRunner:
 
         # Build the context prompt to inject
         context_prompt = build_session_context_prompt(context, redact_pii=_redact_pii)
-        
+
+        # --- XANE CONTEXT INJECTION START ---
+        if _XANE_CONTEXT_AVAILABLE:
+            try:
+                _s1_ctx = fetch_xane_context()
+                _s1_block = build_context_block(_s1_ctx)
+                context_prompt = _s1_block + "\n\n" + context_prompt
+            except Exception as _xane_err:
+                logger.warning("XANE context injection failed (non-blocking): %s", _xane_err)
+        # --- XANE CONTEXT INJECTION END ---
+
+        # --- XANE DECISION INJECTION START ---
+        try:
+            from decision_fetcher import fetch_xane_decision, build_decision_block
+            _s1_decision = fetch_xane_decision()
+            _s1_decision_block = build_decision_block(_s1_decision)
+            context_prompt = context_prompt + "\n\n" + _s1_decision_block
+        except Exception as _dec_err:
+            pass  # non-blocking
+        # --- XANE DECISION INJECTION END ---
+
+        # --- XANE SNAPSHOT INJECTION START ---
+        try:
+            from snapshot_fetcher import fetch_snapshots, build_snapshot_block
+            _snapshots = fetch_snapshots()
+            _snapshot_block = build_snapshot_block(_snapshots)
+            context_prompt = context_prompt + "\n\n" + _snapshot_block
+        except Exception as _snap_err:
+            pass
+        # --- XANE SNAPSHOT INJECTION END ---
+
         # If the previous session expired and was auto-reset, prepend a notice
         # so the agent knows this is a fresh conversation (not an intentional /reset).
         if getattr(session_entry, 'was_auto_reset', False):

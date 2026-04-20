@@ -4055,7 +4055,32 @@ class HermesCLI:
                 if qcmd.get("type") == "exec":
                     import subprocess
                     exec_cmd = qcmd.get("command", "")
-                    if exec_cmd:
+                    # --- BEGIN Hermes Path 3 governance gate (STEP 18.8) ---
+                    _hg_name = base_cmd.lstrip("/")
+                    _hg_d = None
+                    _hg_audit = None
+                    try:
+                        from tools import _gate as _hg_gate, _audit as _hg_audit_mod
+                        _hg_audit = _hg_audit_mod
+                        _hg_d = _hg_gate.decide_quick(_hg_name, exec_cmd, "cli")
+                    except Exception as _hg_exc:
+                        logger.warning("Hermes gate helper import failed, bypassing: %s", _hg_exc)
+                    if _hg_d is not None and not _hg_d["allow"]:
+                        if _hg_audit is not None:
+                            _hg_audit.audit_log(
+                                _hg_d["action_type"], "blocked",
+                                _hg_d["gate_decision_id"],
+                                {**_hg_d["context"],
+                                 "decision": _hg_d["decision"],
+                                 "reason": _hg_d["reason"]},
+                            )
+                        self.console.print(
+                            f"[bold red]🚫 Quick command {base_cmd} blocked by governance[/]\n"
+                            f"[yellow]Decision:[/] {_hg_d['decision']}\n"
+                            f"[yellow]Reason:[/] {_hg_d['reason']}"
+                        )
+                    # --- END Hermes Path 3 governance gate ---
+                    elif exec_cmd:
                         try:
                             result = subprocess.run(
                                 exec_cmd, shell=True, capture_output=True,
@@ -4066,10 +4091,32 @@ class HermesCLI:
                                 self.console.print(_rich_text_from_ansi(output))
                             else:
                                 self.console.print("[dim]Command returned no output[/]")
+                            if _hg_d is not None and _hg_audit is not None:
+                                _hg_audit.audit_log(
+                                    _hg_d["action_type"], "executed",
+                                    _hg_d["gate_decision_id"],
+                                    {**_hg_d["context"], "decision": _hg_d["decision"]},
+                                )
                         except subprocess.TimeoutExpired:
                             self.console.print("[bold red]Quick command timed out (30s)[/]")
+                            if _hg_d is not None and _hg_audit is not None:
+                                _hg_audit.audit_log(
+                                    _hg_d["action_type"], "failed",
+                                    _hg_d["gate_decision_id"],
+                                    {**_hg_d["context"],
+                                     "decision": _hg_d["decision"],
+                                     "error": "timeout"},
+                                )
                         except Exception as e:
                             self.console.print(f"[bold red]Quick command error: {e}[/]")
+                            if _hg_d is not None and _hg_audit is not None:
+                                _hg_audit.audit_log(
+                                    _hg_d["action_type"], "failed",
+                                    _hg_d["gate_decision_id"],
+                                    {**_hg_d["context"],
+                                     "decision": _hg_d["decision"],
+                                     "error": str(e)},
+                                )
                     else:
                         self.console.print(f"[bold red]Quick command '{base_cmd}' has no command defined[/]")
                 elif qcmd.get("type") == "alias":
