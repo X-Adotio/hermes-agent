@@ -4055,31 +4055,155 @@ class HermesCLI:
                 if qcmd.get("type") == "exec":
                     import subprocess
                     exec_cmd = qcmd.get("command", "")
-                    # --- BEGIN Hermes Path 3 governance gate (STEP 18.8) ---
+                    # --- BEGIN Hermes Path 3 governance gate (STEP 18.8/18.9c) ---
                     _hg_name = base_cmd.lstrip("/")
                     _hg_d = None
                     _hg_audit = None
+                    _hg_pending = None
+                    _hg_handled = False
                     try:
-                        from tools import _gate as _hg_gate, _audit as _hg_audit_mod
+                        from tools import _gate as _hg_gate, _audit as _hg_audit_mod, _pending as _hg_pending_mod
                         _hg_audit = _hg_audit_mod
+                        _hg_pending = _hg_pending_mod
                         _hg_d = _hg_gate.decide_quick(_hg_name, exec_cmd, "cli")
                     except Exception as _hg_exc:
                         logger.warning("Hermes gate helper import failed, bypassing: %s", _hg_exc)
-                    if _hg_d is not None and not _hg_d["allow"]:
+
+                    # 18.9c: /approve and /ja consume the latest Hermes pending item.
+                    if (not _hg_handled and _hg_audit is not None and _hg_pending is not None
+                            and _hg_pending.pending_enabled()
+                            and _hg_name in ("approve", "ja")):
+                        _hg_item = _hg_pending.get_latest_pending(status="pending")
+                        _hg_action_type = (_hg_d["action_type"] if _hg_d is not None
+                                           else f"hermes.quick_command.{_hg_name}")
+                        if _hg_item is None:
+                            _hg_audit.audit_log(_hg_action_type, "no_pending_item", None,
+                                                {"platform": "cli", "command": _hg_name})
+                            self.console.print("[bold]📭 No pending approvals to continue.[/]")
+                        else:
+                            _hg_pending.mark_approved(_hg_item["id"])
+                            _hg_replay = _hg_item.get("original_command", "")
+                            if not _hg_replay:
+                                _hg_audit.audit_log(
+                                    _hg_item["action_type"], "approved_then_failed",
+                                    _hg_item.get("gate_decision_id"),
+                                    {**_hg_item.get("context", {}),
+                                     "error": "empty_replay_command",
+                                     "pending_id": _hg_item["id"]})
+                                self.console.print(
+                                    f"[bold red]Pending /{_hg_item['command_name']} had no replay command[/]"
+                                )
+                            else:
+                                try:
+                                    result = subprocess.run(
+                                        _hg_replay, shell=True, capture_output=True,
+                                        text=True, timeout=30)
+                                    output = result.stdout.strip() or result.stderr.strip()
+                                    self.console.print(
+                                        f"[green]✅ Approved /{_hg_item['command_name']} [{_hg_item['id']}][/]"
+                                    )
+                                    if output:
+                                        self.console.print(_rich_text_from_ansi(output))
+                                    _hg_audit.audit_log(
+                                        _hg_item["action_type"], "approved_then_executed",
+                                        _hg_item.get("gate_decision_id"),
+                                        {**_hg_item.get("context", {}),
+                                         "pending_id": _hg_item["id"],
+                                         "approval_command": _hg_name})
+                                except subprocess.TimeoutExpired:
+                                    self.console.print(
+                                        f"[bold red]Approved /{_hg_item['command_name']} timed out (30s)[/]"
+                                    )
+                                    _hg_audit.audit_log(
+                                        _hg_item["action_type"], "approved_then_failed",
+                                        _hg_item.get("gate_decision_id"),
+                                        {**_hg_item.get("context", {}),
+                                         "error": "timeout",
+                                         "pending_id": _hg_item["id"]})
+                                except Exception as e:
+                                    self.console.print(
+                                        f"[bold red]Approved /{_hg_item['command_name']} failed: {e}[/]"
+                                    )
+                                    _hg_audit.audit_log(
+                                        _hg_item["action_type"], "approved_then_failed",
+                                        _hg_item.get("gate_decision_id"),
+                                        {**_hg_item.get("context", {}),
+                                         "error": str(e),
+                                         "pending_id": _hg_item["id"]})
+                        _hg_handled = True
+
+                    # 18.9c: decision=review + pending enabled → queue instead of block.
+                    if (not _hg_handled and _hg_d is not None and not _hg_d["allow"]
+                            and _hg_d["decision"] == "review"
+                            and _hg_pending is not None and _hg_pending.pending_enabled()
+                            and _hg_name not in ("approve", "ja")):
+                        _hg_user_msg = cmd_original[len(base_cmd):].strip()
+                        _hg_item = _hg_pending.create_pending(
+                            command_name=_hg_name,
+                            action_type=_hg_d["action_type"],
+                            original_command=exec_cmd,
+                            original_user_message=_hg_user_msg,
+                            platform="cli",
+                            gate_decision_id=_hg_d["gate_decision_id"],
+                            summary=f"quick_command /{_hg_name}",
+                            context={**_hg_d["context"], "reason": _hg_d["reason"]})
+                        _hg_audit.audit_log(
+                            _hg_d["action_type"], "queued",
+                            _hg_d["gate_decision_id"],
+                            {**_hg_d["context"], "decision": "review",
+                             "pending_id": _hg_item["id"]})
+                        self.console.print(
+                            f"[yellow]📝 /{_hg_name} requires approval and has been queued.[/]\n"
+                            f"ID: {_hg_item['id']}\n"
+                            f"Use /pending to review and /approve (or /ja) to continue."
+                        )
+                        _hg_handled = True
+
+                    # 18.8: block/error → blocked (unchanged)
+                    if not _hg_handled and _hg_d is not None and not _hg_d["allow"]:
                         if _hg_audit is not None:
                             _hg_audit.audit_log(
                                 _hg_d["action_type"], "blocked",
                                 _hg_d["gate_decision_id"],
                                 {**_hg_d["context"],
                                  "decision": _hg_d["decision"],
-                                 "reason": _hg_d["reason"]},
-                            )
+                                 "reason": _hg_d["reason"]})
                         self.console.print(
                             f"[bold red]🚫 Quick command {base_cmd} blocked by governance[/]\n"
                             f"[yellow]Decision:[/] {_hg_d['decision']}\n"
                             f"[yellow]Reason:[/] {_hg_d['reason']}"
                         )
+                        _hg_handled = True
+
+                    # 18.9c: /pending override — render Hermes local queue.
+                    if (not _hg_handled and _hg_d is not None and _hg_d["allow"]
+                            and _hg_name == "pending"
+                            and _hg_pending is not None and _hg_pending.pending_enabled()):
+                        _hg_items = _hg_pending.list_pending(status="pending", limit=20)
+                        if _hg_audit is not None:
+                            _hg_audit.audit_log(
+                                _hg_d["action_type"], "executed",
+                                _hg_d["gate_decision_id"],
+                                {**_hg_d["context"],
+                                 "decision": _hg_d["decision"],
+                                 "pending_count": len(_hg_items)})
+                        if not _hg_items:
+                            self.console.print("[dim]📭 No pending approvals.[/]")
+                        else:
+                            self.console.print(
+                                f"[bold]📬 {len(_hg_items)} pending approval(s):[/]"
+                            )
+                            for _hg_it in _hg_items:
+                                _hg_msg = (_hg_it.get("original_user_message") or "").strip() or "(no message)"
+                                self.console.print(
+                                    f"  • [{_hg_it['id']}] /{_hg_it['command_name']} — {_hg_msg[:60]}"
+                                )
+                            self.console.print("\n[dim]Use /approve or /ja to continue the latest.[/]")
+                        _hg_handled = True
                     # --- END Hermes Path 3 governance gate ---
+
+                    if _hg_handled:
+                        pass  # already handled by bridge above
                     elif exec_cmd:
                         try:
                             result = subprocess.run(
