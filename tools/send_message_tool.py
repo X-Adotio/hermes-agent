@@ -14,6 +14,192 @@ import time
 
 logger = logging.getLogger(__name__)
 
+# --- STEP 18.11 Path 4a email governance (module-level flag reads) ---
+_HERMES_GATE_GLOBAL_RAW = os.environ.get("HERMES_GATE_ENABLED", "").strip().lower()
+_HERMES_GATE_TOOL_RAW = os.environ.get("HERMES_GATE_TOOL_ENABLED", "").strip().lower()
+_HERMES_GATE_EMAIL_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_EMAIL_SEND_ENABLED", "").strip().lower()
+_HERMES_EMAIL_GATE_ACTION = "hermes.tool.email_send"
+
+
+def _hermes_email_gate_enabled() -> bool:
+    if _HERMES_GATE_GLOBAL_RAW not in ("1", "true", "yes", "on"):
+        return False
+    if _HERMES_GATE_TOOL_RAW in ("0", "false", "no", "off"):
+        return False
+    if _HERMES_GATE_EMAIL_RAW in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def _hermes_email_guard(args, platform_name, chat_id, cleaned_message):
+    """Path 4a entry guard. Returns (deny_dict_or_None, state_dict).
+
+    Caller should return json.dumps(deny_dict) immediately when deny_dict
+    is not None. state_dict carries gate_decision_id + replay markers so
+    the caller can emit a post-send audit via _hermes_email_post_audit.
+    """
+    state = {"gate_id": None, "replay_item": None,
+             "replay_mode": False, "immediate": False}
+    if platform_name != "email" or not _hermes_email_gate_enabled():
+        return None, state
+    try:
+        from tools import _gate as _hg_gate
+        from tools import _audit as _hg_audit
+        from tools import _pending as _hg_pending
+    except Exception as exc:
+        logger.warning(
+            "Hermes email gate helpers unavailable (%s); fall-through to send.",
+            exc)
+        return None, state
+    audit_ctx = {
+        "recipient": chat_id,
+        "body_preview": (cleaned_message or "")[:200],
+        "platform": "email",
+    }
+    approved_pid = args.get("approved_pending_id") if isinstance(args, dict) else None
+
+    # --- Approved replay branch ---
+    if approved_pid:
+        items = _hg_pending.load_pending()
+        item = next((i for i in items if i.get("id") == approved_pid), None)
+        if (item and item.get("status") == "approved"
+                and item.get("action_type") == _HERMES_EMAIL_GATE_ACTION):
+            # Consume: transition to terminal "executed" state before sending.
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            for it in items:
+                if it.get("id") == approved_pid:
+                    it["status"] = "executed"
+                    it["executed_at"] = now
+                    break
+            _hg_pending.save_pending(items)
+            state["replay_item"] = item
+            state["replay_mode"] = True
+            state["gate_id"] = item.get("gate_decision_id")
+            return None, state
+        _hg_audit.audit_log(
+            _HERMES_EMAIL_GATE_ACTION, "approved_replay_rejected", None,
+            {**audit_ctx, "pending_id": approved_pid,
+             "reason": "missing_or_consumed_or_mismatch"})
+        return ({
+            "approved": False,
+            "status": "blocked",
+            "reason": ("approved_pending_id invalid, already consumed, "
+                       "or mismatched action_type"),
+            "action_type": _HERMES_EMAIL_GATE_ACTION,
+            "decision": "block",
+            "pending_id": approved_pid,
+        }, state)
+
+    # --- Normal gate check ---
+    policy_hints = {"risk": "high", "reversible": False, "channel": "email"}
+    gate_ctx = {
+        "recipient": chat_id,
+        "subject": "Hermes Agent",
+        "body_preview": (cleaned_message or "")[:200],
+        "session_key": os.environ.get("HERMES_SESSION_KEY"),
+    }
+    summary = "email to %s: %s" % (chat_id, (cleaned_message or "")[:100])
+    try:
+        gd = _hg_gate.gate_check(_HERMES_EMAIL_GATE_ACTION, summary,
+                                 gate_ctx, policy_hints, timeout=1.5)
+    except Exception as exc:
+        gd = {"allowed": False, "decision": "error",
+              "reason": "gate_exception: %s" % exc.__class__.__name__,
+              "gate_decision_id": None}
+    gate_id = gd.get("gate_decision_id")
+    audit_ctx.update({
+        "gate_decision_id": gate_id,
+        "decision": gd.get("decision"),
+        "reason": gd.get("reason"),
+        "policy_hints": policy_hints,
+    })
+    decision = gd.get("decision")
+
+    if decision == "auto":
+        # Not expected under review policy, but handled: allow immediate send.
+        _hg_audit.audit_log(
+            _HERMES_EMAIL_GATE_ACTION, "immediate_execute", gate_id, audit_ctx)
+        state["gate_id"] = gate_id
+        state["immediate"] = True
+        return None, state
+
+    if decision == "review":
+        item = _hg_pending.create_pending(
+            command_name="email_send",
+            action_type=_HERMES_EMAIL_GATE_ACTION,
+            original_command="tool:send_message",
+            original_user_message=(cleaned_message or "")[:200],
+            platform="tool",
+            gate_decision_id=gate_id,
+            summary=summary,
+            context={
+                "recipient": chat_id,
+                "subject": "Hermes Agent",
+                "message": cleaned_message or "",
+                "reason": gd.get("reason"),
+            },
+        )
+        _hg_audit.audit_log(
+            _HERMES_EMAIL_GATE_ACTION, "queued", gate_id,
+            {**audit_ctx, "pending_id": item["id"]})
+        return ({
+            "approved": False,
+            "status": "approval_required",
+            "reason": "This email requires approval and has been queued",
+            "action_type": _HERMES_EMAIL_GATE_ACTION,
+            "decision": "review",
+            "pending_id": item["id"],
+            "gate_decision_id": gate_id,
+        }, state)
+
+    if decision == "error":
+        _hg_audit.audit_log(
+            _HERMES_EMAIL_GATE_ACTION, "gate_error_failed_closed",
+            gate_id, audit_ctx)
+        return ({
+            "approved": False,
+            "status": "blocked",
+            "reason": "Hermes gate error (email is irreversible): %s" % gd.get("reason"),
+            "action_type": _HERMES_EMAIL_GATE_ACTION,
+            "decision": "error",
+            "gate_decision_id": gate_id,
+        }, state)
+
+    # block / anything else
+    _hg_audit.audit_log(
+        _HERMES_EMAIL_GATE_ACTION, "gate_blocked", gate_id, audit_ctx)
+    return ({
+        "approved": False,
+        "status": "blocked",
+        "reason": "Blocked by governance: %s" % gd.get("reason", decision),
+        "action_type": _HERMES_EMAIL_GATE_ACTION,
+        "decision": decision,
+        "gate_decision_id": gate_id,
+    }, state)
+
+
+def _hermes_email_post_audit(state, chat_id, result):
+    """Emit post-send audit for approved-replay or immediate-execute paths."""
+    if not (state.get("replay_mode") or state.get("immediate")):
+        return
+    try:
+        from tools._audit import audit_log as _hg_audit_log
+    except Exception:
+        return
+    success = isinstance(result, dict) and bool(result.get("success"))
+    err = None
+    if isinstance(result, dict) and not success:
+        err = result.get("error")
+    ctx = {"recipient": chat_id, "platform": "email", "error": err}
+    if state.get("replay_mode"):
+        outcome = "approved_then_executed" if success else "approved_then_failed"
+        ctx["pending_id"] = (state["replay_item"].get("id")
+                             if state.get("replay_item") else None)
+    else:
+        outcome = "executed" if success else "failed"
+    _hg_audit_log(_HERMES_EMAIL_GATE_ACTION, outcome, state.get("gate_id"), ctx)
+
 _TELEGRAM_TOPIC_TARGET_RE = re.compile(r"^\s*(-?\d+)(?::(\d+))?\s*$")
 _FEISHU_TARGET_RE = re.compile(r"^\s*((?:oc|ou|on|chat|open)_[-A-Za-z0-9]+)(?::([-A-Za-z0-9_]+))?\s*$")
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
@@ -165,6 +351,13 @@ def _handle_send(args):
     if duplicate_skip:
         return json.dumps(duplicate_skip)
 
+    # --- STEP 18.11 Path 4a governance gate (email only) ---
+    _hg_deny, _hg_state = _hermes_email_guard(
+        args, platform_name, chat_id, cleaned_message)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
+    # --- END Path 4a gate ---
+
     try:
         from model_tools import _run_async
         result = _run_async(
@@ -190,9 +383,15 @@ def _handle_send(args):
             except Exception:
                 pass
 
+        _hermes_email_post_audit(_hg_state, chat_id, result)
         return json.dumps(result)
     except Exception as e:
-        return json.dumps({"error": f"Send failed: {e}"})
+        _err = {"error": f"Send failed: {e}"}
+        try:
+            _hermes_email_post_audit(_hg_state, chat_id, _err)
+        except Exception:
+            pass
+        return json.dumps(_err)
 
 
 def _parse_target_ref(platform_name: str, target_ref: str):
