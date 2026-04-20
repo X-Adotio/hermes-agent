@@ -18,6 +18,23 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# --- STEP 18.10 Path 1 governance gate config (read once at import) ---
+_HERMES_GATE_GLOBAL_ENABLED = os.environ.get(
+    "HERMES_GATE_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+_HERMES_GATE_SHELL_RAW = os.environ.get(
+    "HERMES_GATE_SHELL_ENABLED", "").strip().lower()
+_IRREVERSIBLE_SHELL_PATTERN = re.compile(
+    r"\b(rm\s+-[^\s]*r|mkfs\b|dd\s+.*\bof=)", re.IGNORECASE)
+
+
+def _hermes_shell_gate_enabled() -> bool:
+    """Path 1 gate active only when global flag on and shell surface not off."""
+    if not _HERMES_GATE_GLOBAL_ENABLED:
+        return False
+    if _HERMES_GATE_SHELL_RAW in ("0", "false", "no", "off"):
+        return False
+    return True
+
 # Sensitive write targets that should trigger approval even when referenced
 # via shell expansions like $HOME or $HERMES_HOME.
 _SSH_SENSITIVE_PATH = r'(?:~|\$home|\$\{home\})/\.ssh(?:/|$)'
@@ -614,9 +631,13 @@ def _format_tirith_description(tirith_result: dict) -> str:
     return "Security scan — " + "; ".join(parts)
 
 
-def check_all_command_guards(command: str, env_type: str,
-                             approval_callback=None) -> dict:
-    """Run all pre-exec security checks and return a single approval decision.
+def _check_all_command_guards_impl(command: str, env_type: str,
+                                   approval_callback=None) -> dict:
+    """Run tirith+regex guard checks and return a single approval decision.
+
+    Internal implementation. Called by the public ``check_all_command_guards``
+    wrapper (STEP 18.10) which adds a Phase 0 Hermes Profile API gate in
+    front of this function. Body unchanged from pre-18.10.
 
     Gathers findings from tirith and dangerous-command detection, then
     presents them as a single combined approval request. This prevents
@@ -838,3 +859,162 @@ def check_all_command_guards(command: str, env_type: str,
             save_permanent_allowlist(_permanent_approved)
 
     return {"approved": True, "message": None}
+
+
+# =========================================================================
+# STEP 18.10 — Hermes Path 1 Profile API gate wrapper
+# =========================================================================
+# Public ``check_all_command_guards`` (imported by terminal_tool) is now a
+# thin wrapper that adds Phase 0 Hermes governance in front of the existing
+# tirith + regex + prompt logic (moved to ``_check_all_command_guards_impl``).
+#
+# Defense-in-depth semantics:
+#   - Gate allow (decision=auto) does NOT mean "execute". It means
+#     "governance approves; tirith gets to decide next."
+#   - Both gate AND tirith must pass for the command to proceed to
+#     terminal_tool.execute().
+#
+# Fail policy:
+#   - Gate disabled (flag off)            → bypass, call impl as before
+#   - Gate allow                          → call impl, audit combined outcome
+#   - Gate review / block                 → deny, audit gate_blocked
+#   - Gate error + risk=high              → deny, audit gate_error_failed_closed
+#   - Gate error + risk=low               → call impl (fail-open)
+#
+# Audit is pre-execution only in this step. Subprocess success/failure is
+# outside approval.py scope and belongs in a later terminal_tool.execute
+# post-hook.
+
+
+def check_all_command_guards(command: str, env_type: str,
+                             approval_callback=None) -> dict:
+    """Public entry point — Phase 0 Hermes gate + Phase 1+ existing guards.
+
+    If the Hermes shell gate is disabled (default), behavior is identical
+    to pre-18.10: this delegates directly to the internal implementation.
+    """
+    if not _hermes_shell_gate_enabled():
+        return _check_all_command_guards_impl(command, env_type,
+                                              approval_callback=approval_callback)
+
+    # Lazy import so the helpers are not loaded on every cold start when
+    # the gate is disabled.
+    try:
+        from tools._gate import gate_check as _hg_gate_check
+        from tools._audit import audit_log as _hg_audit_log
+    except Exception as exc:
+        logger.warning(
+            "Hermes shell gate helpers unavailable (%s); falling through "
+            "to tirith+regex only.", exc)
+        return _check_all_command_guards_impl(command, env_type,
+                                              approval_callback=approval_callback)
+
+    # Compute policy_hints for this command.
+    is_dangerous, pattern_key, _desc = detect_dangerous_command(command)
+    policy_hints = {
+        "risk": "high" if is_dangerous else "low",
+        "pattern_key": pattern_key,
+        "reversible": not bool(_IRREVERSIBLE_SHELL_PATTERN.search(command.lower())),
+    }
+    gate_context = {
+        "command_full": command,
+        "env_type": env_type,
+        "session_key": os.environ.get("HERMES_SESSION_KEY"),
+    }
+    action_type = "hermes.shell.execute"
+    audit_context_base = {
+        "command_preview": command[:200],
+        "env_type": env_type,
+        "pattern_key": pattern_key,
+        "policy_hints": policy_hints,
+    }
+
+    try:
+        gate_decision = _hg_gate_check(
+            action_type=action_type,
+            summary=command[:200],
+            context=gate_context,
+            policy_hints=policy_hints,
+            timeout=1.5,
+        )
+    except Exception as exc:
+        logger.warning("Hermes gate_check raised (%s); treating as error.", exc)
+        gate_decision = {
+            "allowed": False,
+            "decision": "error",
+            "reason": f"gate_exception: {exc.__class__.__name__}",
+            "gate_decision_id": None,
+        }
+
+    gate_decision_id = gate_decision.get("gate_decision_id")
+    audit_context = {
+        **audit_context_base,
+        "gate_decision_id": gate_decision_id,
+        "decision": gate_decision.get("decision"),
+        "reason": gate_decision.get("reason"),
+    }
+
+    # --- Branch on gate decision ---
+    fail_open = False
+
+    if gate_decision["allowed"]:
+        # Phase 0 pass → run existing guards
+        pass
+    elif gate_decision.get("decision") == "error":
+        if policy_hints["risk"] == "high":
+            _hg_audit_log(action_type, "gate_error_failed_closed",
+                          gate_decision_id, audit_context)
+            return {
+                "approved": False,
+                "status": "blocked",
+                "reason": (
+                    "Hermes gate error on high-risk command: "
+                    + str(gate_decision.get("reason"))
+                ),
+                "action_type": action_type,
+                "decision": "error",
+                "gate_decision_id": gate_decision_id,
+                "message": (
+                    "BLOCKED: Hermes governance gate errored on a high-risk "
+                    "command and failed closed. Do NOT retry without fixing "
+                    "the gate."
+                ),
+            }
+        fail_open = True  # error + low risk → proceed to tirith
+    else:
+        # review / block / other non-auto non-error denial
+        _hg_audit_log(action_type, "gate_blocked",
+                      gate_decision_id, audit_context)
+        return {
+            "approved": False,
+            "status": "blocked",
+            "reason": "Hermes governance: " + str(
+                gate_decision.get("reason", gate_decision.get("decision"))),
+            "action_type": action_type,
+            "decision": gate_decision.get("decision"),
+            "gate_decision_id": gate_decision_id,
+            "message": (
+                "BLOCKED by Hermes governance (decision="
+                + str(gate_decision.get("decision")) + "): "
+                + str(gate_decision.get("reason"))
+            ),
+        }
+
+    # --- Gate passed (allow or fail-open); call existing guards ---
+    impl_result = _check_all_command_guards_impl(
+        command, env_type, approval_callback=approval_callback)
+
+    # --- Audit combined outcome ---
+    proceed = bool(impl_result.get("approved"))
+    if fail_open:
+        outcome = ("gate_error_failed_open_proceed" if proceed
+                   else "gate_error_failed_open_tirith_blocked")
+    else:
+        outcome = ("gate_allowed_proceed" if proceed
+                   else "gate_allowed_tirith_blocked")
+    _hg_audit_log(action_type, outcome, gate_decision_id, {
+        **audit_context,
+        "impl_status": impl_result.get("status"),
+        "impl_approved": proceed,
+    })
+    return impl_result
