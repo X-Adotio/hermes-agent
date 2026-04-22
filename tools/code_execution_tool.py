@@ -57,6 +57,488 @@ MAX_STDOUT_BYTES = 50_000    # 50 KB
 MAX_STDERR_BYTES = 10_000    # 10 KB
 
 
+# --- STEP 18.13 code-execution governance (module-level flag reads) ---
+_HERMES_GATE_GLOBAL_RAW = os.environ.get(
+    "HERMES_GATE_ENABLED", "").strip().lower()
+_HERMES_GATE_TOOL_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_ENABLED", "").strip().lower()
+_HERMES_GATE_CODEEXEC_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_CODEEXEC_ENABLED", "").strip().lower()
+_HERMES_GATE_CODEEXEC_ENTRY_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_CODEEXEC_ENTRY_ENABLED", "").strip().lower()
+_HERMES_GATE_CODEEXEC_SEARCH_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_CODEEXEC_SEARCH_ENABLED", "").strip().lower()
+_HERMES_GATE_CODEEXEC_FS_READ_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_CODEEXEC_FS_READ_ENABLED", "").strip().lower()
+_HERMES_GATE_CODEEXEC_FS_WRITE_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_CODEEXEC_FS_WRITE_ENABLED", "").strip().lower()
+_HERMES_GATE_CODEEXEC_SHELL_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_CODEEXEC_SHELL_ENABLED", "").strip().lower()
+_HERMES_SHADOW_RAW = os.environ.get(
+    "HERMES_GATE_SHADOW_MODE", "").strip().lower()
+
+_HERMES_CODEEXEC_ENTRY_ACTION = "hermes.tool.code_execution.execute"
+
+_HERMES_CODEEXEC_RPC_TOOL_CLASS_MAP = {
+    "web_search":   ("search",   "hermes.tool.code_execution.rpc.search"),
+    "web_extract":  ("search",   "hermes.tool.code_execution.rpc.search"),
+    "search_files": ("fs_read",  "hermes.tool.code_execution.rpc.fs_read"),
+    "read_file":    ("fs_read",  "hermes.tool.code_execution.rpc.fs_read"),
+    "write_file":   ("fs_write", "hermes.tool.code_execution.rpc.fs_write"),
+    "patch":        ("fs_write", "hermes.tool.code_execution.rpc.fs_write"),
+    "terminal":     ("shell",    "hermes.tool.code_execution.rpc.shell"),
+}
+
+_HERMES_CODEEXEC_POLICY_HINTS = {
+    "entry":    {"risk": "high", "reversible": False,
+                 "channel": "code_execution"},
+    "search":   {"risk": "low",  "reversible": True,
+                 "channel": "code_exec_rpc"},
+    "fs_read":  {"risk": "low",  "reversible": True,
+                 "channel": "code_exec_rpc"},
+    "fs_write": {"risk": "high", "reversible": False,
+                 "channel": "code_exec_rpc"},
+    "shell":    {"risk": "high", "reversible": False,
+                 "channel": "code_exec_rpc"},
+}
+
+# Which classes fail-closed on gate_error.
+_HERMES_CODEEXEC_FAIL_CLOSED = frozenset({"entry", "fs_write", "shell"})
+
+
+def _hermes_shadow_mode_enabled() -> bool:
+    return _HERMES_SHADOW_RAW in ("1", "true", "yes", "on")
+
+
+def _hermes_codeexec_gate_enabled(action_class: str) -> bool:
+    _OFF = ("0", "false", "no", "off")
+    if _HERMES_GATE_GLOBAL_RAW not in ("1", "true", "yes", "on"):
+        return False
+    if _HERMES_GATE_TOOL_RAW in _OFF:
+        return False
+    if _HERMES_GATE_CODEEXEC_RAW in _OFF:
+        return False
+    class_raw = {
+        "entry":    _HERMES_GATE_CODEEXEC_ENTRY_RAW,
+        "search":   _HERMES_GATE_CODEEXEC_SEARCH_RAW,
+        "fs_read":  _HERMES_GATE_CODEEXEC_FS_READ_RAW,
+        "fs_write": _HERMES_GATE_CODEEXEC_FS_WRITE_RAW,
+        "shell":    _HERMES_GATE_CODEEXEC_SHELL_RAW,
+    }.get(action_class, "")
+    if class_raw in _OFF:
+        return False
+    return True
+
+
+def _hermes_codeexec_entry_guard(code, approved_pending_id=None):
+    """Entry guard for execute_code. Returns (deny_dict_or_None, state)."""
+    action_type = _HERMES_CODEEXEC_ENTRY_ACTION
+    action_class = "entry"
+    state = {
+        "gate_id": None,
+        "replay_item": None,
+        "replay_mode": False,
+        "immediate": False,
+        "shadow": False,
+        "shadow_decision": None,
+        "action_type": action_type,
+        "action_class": action_class,
+    }
+    if not _hermes_codeexec_gate_enabled(action_class):
+        return None, state
+    try:
+        from tools import _gate as _hg_gate
+        from tools import _audit as _hg_audit
+        from tools import _pending as _hg_pending
+    except Exception as exc:
+        logger.warning(
+            "Hermes code_execution entry gate helpers unavailable (%s); "
+            "fall-through.", exc)
+        return None, state
+
+    policy_hints = _HERMES_CODEEXEC_POLICY_HINTS[action_class]
+    code_preview = (code or "")[:200]
+    audit_ctx = {
+        "code_preview": code_preview,
+        "code_len": len(code or ""),
+    }
+
+    # --- Shadow mode short-circuit ---
+    if _hermes_shadow_mode_enabled():
+        summary = "execute_code entry: %s" % code_preview[:80]
+        try:
+            gd = _hg_gate.gate_check(action_type, summary, audit_ctx,
+                                     policy_hints, timeout=1.5)
+        except Exception as exc:
+            gd = {"allowed": False, "decision": "error",
+                  "reason": "gate_exception: %s" % exc.__class__.__name__,
+                  "gate_decision_id": None}
+        raw_decision = gd.get("decision")
+        shadow_decision = {
+            "auto": "auto", "review": "queue", "block": "block",
+        }.get(raw_decision, "error")
+        state["shadow"] = True
+        state["shadow_decision"] = shadow_decision
+        state["gate_id"] = gd.get("gate_decision_id")
+        state["audit_ctx"] = dict(audit_ctx)
+        state["policy_hints"] = policy_hints
+        state["gate_reason"] = gd.get("reason")
+        state["gate_raw_decision"] = raw_decision
+        return None, state
+
+    # --- Approved replay branch ---
+    if approved_pending_id:
+        items = _hg_pending.load_pending()
+        item = next(
+            (i for i in items if i.get("id") == approved_pending_id), None)
+        if (item and item.get("status") == "approved"
+                and item.get("action_type") == action_type):
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            for it in items:
+                if it.get("id") == approved_pending_id:
+                    it["status"] = "executed"
+                    it["executed_at"] = now
+                    break
+            _hg_pending.save_pending(items)
+            state["replay_item"] = item
+            state["replay_mode"] = True
+            state["gate_id"] = item.get("gate_decision_id")
+            return None, state
+        _hg_audit.audit_log(
+            action_type, "approved_replay_rejected", None,
+            {**audit_ctx, "pending_id": approved_pending_id,
+             "reason": "missing_or_consumed_or_mismatch"})
+        return ({
+            "approved": False,
+            "status": "blocked",
+            "reason": ("approved_pending_id invalid, already consumed, "
+                       "or mismatched action_type"),
+            "action_type": action_type,
+            "decision": "block",
+            "pending_id": approved_pending_id,
+        }, state)
+
+    # --- Normal gate check ---
+    summary = "execute_code entry: %s" % code_preview[:80]
+    try:
+        gd = _hg_gate.gate_check(action_type, summary, audit_ctx,
+                                 policy_hints, timeout=1.5)
+    except Exception as exc:
+        gd = {"allowed": False, "decision": "error",
+              "reason": "gate_exception: %s" % exc.__class__.__name__,
+              "gate_decision_id": None}
+    gate_id = gd.get("gate_decision_id")
+    outcome_ctx = {**audit_ctx, "gate_decision_id": gate_id,
+                   "decision": gd.get("decision"),
+                   "reason": gd.get("reason"),
+                   "policy_hints": policy_hints}
+    decision = gd.get("decision")
+
+    if decision == "auto":
+        _hg_audit.audit_log(action_type, "immediate_execute",
+                            gate_id, outcome_ctx)
+        state["gate_id"] = gate_id
+        state["immediate"] = True
+        return None, state
+
+    if decision == "review":
+        item = _hg_pending.create_pending(
+            command_name="execute_code",
+            action_type=action_type,
+            original_command="tool:execute_code",
+            original_user_message=code_preview,
+            platform="tool",
+            gate_decision_id=gate_id,
+            summary=summary,
+            context=audit_ctx,
+        )
+        _hg_audit.audit_log(
+            action_type, "queued", gate_id,
+            {**outcome_ctx, "pending_id": item["id"]})
+        return ({
+            "approved": False,
+            "status": "approval_required",
+            "reason": ("execute_code requires approval "
+                       "and has been queued"),
+            "action_type": action_type,
+            "decision": "review",
+            "pending_id": item["id"],
+            "gate_decision_id": gate_id,
+        }, state)
+
+    if decision == "error":
+        # entry always fail-closed
+        _hg_audit.audit_log(action_type, "gate_error_failed_closed",
+                            gate_id, outcome_ctx)
+        return ({
+            "approved": False,
+            "status": "blocked",
+            "reason": ("Hermes gate error (execute_code is irreversible): %s"
+                       % gd.get("reason")),
+            "action_type": action_type,
+            "decision": "error",
+            "gate_decision_id": gate_id,
+        }, state)
+
+    # block / anything else
+    _hg_audit.audit_log(action_type, "gate_blocked", gate_id, outcome_ctx)
+    return ({
+        "approved": False,
+        "status": "blocked",
+        "reason": "Blocked by governance: %s" % gd.get("reason", decision),
+        "action_type": action_type,
+        "decision": decision,
+        "gate_decision_id": gate_id,
+    }, state)
+
+
+def _hermes_codeexec_entry_post_audit(state, result):
+    """Emit post-execution audit for execute_code entry gate.
+
+    - Shadow mode: translates shadow_decision to shadow_* outcome.
+    - Replay mode: emits approved_then_executed / approved_then_failed.
+    - Immediate / gate_error_failed_open: already audited in guard.
+    """
+    try:
+        from tools._audit import audit_log as _hg_audit_log
+    except Exception:
+        return
+    success = False
+    err = None
+    try:
+        obj = json.loads(result) if isinstance(result, str) else result
+        if isinstance(obj, dict):
+            ok_status = obj.get("status") in (None, "success", "ok")
+            success = ok_status and not obj.get("error")
+            if not success:
+                err = obj.get("error") or obj.get("status")
+    except Exception:
+        pass
+
+    if state.get("shadow"):
+        sd = state.get("shadow_decision", "error")
+        _map = {
+            "auto": "shadow_would_auto",
+            "queue": "shadow_would_queue",
+            "block": "shadow_would_block",
+            "error": "shadow_gate_error",
+        }
+        outcome = _map.get(sd, "shadow_gate_error")
+        if not outcome.startswith("shadow_"):
+            outcome = "shadow_" + outcome
+        ctx = dict(state.get("audit_ctx") or {})
+        ctx.update({
+            "action_class": state.get("action_class"),
+            "shadow_decision": sd,
+            "gate_raw_decision": state.get("gate_raw_decision"),
+            "gate_decision_id": state.get("gate_id"),
+            "policy_hints": state.get("policy_hints"),
+            "reason": state.get("gate_reason"),
+            "executed_success": success,
+            "executed_error": err,
+        })
+        _hg_audit_log(state.get("action_type"), outcome,
+                      state.get("gate_id"), ctx)
+        return
+
+    if not state.get("replay_mode"):
+        return
+    pid = (state["replay_item"].get("id")
+           if state.get("replay_item") else None)
+    ctx = {"action_class": state.get("action_class"),
+           "error": err, "pending_id": pid}
+    outcome = "approved_then_executed" if success else "approved_then_failed"
+    _hg_audit_log(state.get("action_type"), outcome,
+                  state.get("gate_id"), ctx)
+
+
+def _hermes_codeexec_rpc_guard(tool_name, args):
+    """Per-RPC-call guard. Fresh per call — no replay in MVP.
+
+    Returns (deny_dict_or_None, state_dict). Deny dict is returned over
+    the RPC wire as JSON so the child script gets a structured refusal.
+    """
+    state = {
+        "gate_id": None,
+        "immediate": False,
+        "shadow": False,
+        "shadow_decision": None,
+        "action_type": None,
+        "action_class": None,
+    }
+    mapping = _HERMES_CODEEXEC_RPC_TOOL_CLASS_MAP.get(tool_name)
+    if not mapping:
+        return None, state
+    action_class, action_type = mapping
+    state["action_type"] = action_type
+    state["action_class"] = action_class
+
+    if not _hermes_codeexec_gate_enabled(action_class):
+        return None, state
+    try:
+        from tools import _gate as _hg_gate
+        from tools import _audit as _hg_audit
+        from tools import _pending as _hg_pending
+    except Exception as exc:
+        logger.warning(
+            "Hermes code_execution RPC gate helpers unavailable (%s); "
+            "fall-through.", exc)
+        return None, state
+
+    policy_hints = _HERMES_CODEEXEC_POLICY_HINTS[action_class]
+    args_preview = str(args)[:200]
+    audit_ctx = {
+        "rpc_tool": tool_name,
+        "args_preview": args_preview,
+    }
+
+    # --- Shadow mode short-circuit ---
+    if _hermes_shadow_mode_enabled():
+        summary = "rpc.%s %s" % (action_class, tool_name)
+        try:
+            gd = _hg_gate.gate_check(action_type, summary, audit_ctx,
+                                     policy_hints, timeout=1.5)
+        except Exception as exc:
+            gd = {"allowed": False, "decision": "error",
+                  "reason": "gate_exception: %s" % exc.__class__.__name__,
+                  "gate_decision_id": None}
+        raw_decision = gd.get("decision")
+        shadow_decision = {
+            "auto": "auto", "review": "queue", "block": "block",
+        }.get(raw_decision, "error")
+        state["shadow"] = True
+        state["shadow_decision"] = shadow_decision
+        state["gate_id"] = gd.get("gate_decision_id")
+        state["audit_ctx"] = dict(audit_ctx)
+        state["policy_hints"] = policy_hints
+        state["gate_reason"] = gd.get("reason")
+        state["gate_raw_decision"] = raw_decision
+        return None, state
+
+    # --- Normal gate check ---
+    summary = "rpc.%s %s" % (action_class, tool_name)
+    try:
+        gd = _hg_gate.gate_check(action_type, summary, audit_ctx,
+                                 policy_hints, timeout=1.5)
+    except Exception as exc:
+        gd = {"allowed": False, "decision": "error",
+              "reason": "gate_exception: %s" % exc.__class__.__name__,
+              "gate_decision_id": None}
+    gate_id = gd.get("gate_decision_id")
+    outcome_ctx = {**audit_ctx, "gate_decision_id": gate_id,
+                   "decision": gd.get("decision"),
+                   "reason": gd.get("reason"),
+                   "policy_hints": policy_hints}
+    decision = gd.get("decision")
+
+    if decision == "auto":
+        _hg_audit.audit_log(action_type, "immediate_execute",
+                            gate_id, outcome_ctx)
+        state["gate_id"] = gate_id
+        state["immediate"] = True
+        return None, state
+
+    if decision == "review":
+        item = _hg_pending.create_pending(
+            command_name="rpc_" + action_class,
+            action_type=action_type,
+            original_command="tool:execute_code.rpc." + tool_name,
+            original_user_message=args_preview,
+            platform="tool",
+            gate_decision_id=gate_id,
+            summary=summary,
+            context=audit_ctx,
+        )
+        _hg_audit.audit_log(
+            action_type, "queued", gate_id,
+            {**outcome_ctx, "pending_id": item["id"]})
+        return ({
+            "approved": False,
+            "status": "approval_required",
+            "reason": ("RPC tool %s requires approval and has been queued "
+                       "(MVP: no in-script replay)" % tool_name),
+            "action_type": action_type,
+            "decision": "review",
+            "pending_id": item["id"],
+            "gate_decision_id": gate_id,
+        }, state)
+
+    if decision == "error":
+        if action_class in _HERMES_CODEEXEC_FAIL_CLOSED:
+            _hg_audit.audit_log(action_type, "gate_error_failed_closed",
+                                gate_id, outcome_ctx)
+            return ({
+                "approved": False,
+                "status": "blocked",
+                "reason": ("Hermes gate error (RPC %s is irreversible): %s"
+                           % (action_class, gd.get("reason"))),
+                "action_type": action_type,
+                "decision": "error",
+                "gate_decision_id": gate_id,
+            }, state)
+        _hg_audit.audit_log(action_type, "gate_error_failed_open",
+                            gate_id, outcome_ctx)
+        state["gate_id"] = gate_id
+        state["immediate"] = True
+        return None, state
+
+    # block
+    _hg_audit.audit_log(action_type, "gate_blocked", gate_id, outcome_ctx)
+    return ({
+        "approved": False,
+        "status": "blocked",
+        "reason": "Blocked by governance: %s" % gd.get("reason", decision),
+        "action_type": action_type,
+        "decision": decision,
+        "gate_decision_id": gate_id,
+    }, state)
+
+
+def _hermes_codeexec_rpc_post_audit(state, result):
+    """Post-audit for RPC gate. Only emits in shadow mode."""
+    if not state.get("shadow"):
+        return
+    try:
+        from tools._audit import audit_log as _hg_audit_log
+    except Exception:
+        return
+    success = False
+    err = None
+    try:
+        obj = json.loads(result) if isinstance(result, str) else result
+        if isinstance(obj, dict):
+            if obj.get("error"):
+                err = obj.get("error")
+            else:
+                success = True
+    except Exception:
+        pass
+    sd = state.get("shadow_decision", "error")
+    _map = {
+        "auto": "shadow_would_auto",
+        "queue": "shadow_would_queue",
+        "block": "shadow_would_block",
+        "error": "shadow_gate_error",
+    }
+    outcome = _map.get(sd, "shadow_gate_error")
+    if not outcome.startswith("shadow_"):
+        outcome = "shadow_" + outcome
+    ctx = dict(state.get("audit_ctx") or {})
+    ctx.update({
+        "action_class": state.get("action_class"),
+        "shadow_decision": sd,
+        "gate_raw_decision": state.get("gate_raw_decision"),
+        "gate_decision_id": state.get("gate_id"),
+        "policy_hints": state.get("policy_hints"),
+        "reason": state.get("gate_reason"),
+        "executed_success": success,
+        "executed_error": err,
+    })
+    _hg_audit_log(state.get("action_type"), outcome,
+                  state.get("gate_id"), ctx)
+# --- END STEP 18.13 helpers ---
+
+
 def check_sandbox_requirements() -> bool:
     """Code execution sandbox requires a POSIX OS for Unix domain sockets."""
     return SANDBOX_AVAILABLE
@@ -295,6 +777,22 @@ def _rpc_server_loop(
                     for param in _TERMINAL_BLOCKED_PARAMS:
                         tool_args.pop(param, None)
 
+                # --- STEP 18.13 RPC governance gate ---
+                _hg_rpc_deny, _hg_rpc_state = _hermes_codeexec_rpc_guard(
+                    tool_name, tool_args)
+                if _hg_rpc_deny is not None:
+                    resp = json.dumps(_hg_rpc_deny)
+                    call_duration = time.monotonic() - call_start
+                    tool_call_log.append({
+                        "tool": tool_name,
+                        "args_preview": str(tool_args)[:80],
+                        "duration": round(call_duration, 2),
+                        "governance": _hg_rpc_deny.get("decision"),
+                    })
+                    conn.sendall((resp + "\n").encode())
+                    continue
+                # --- END RPC gate ---
+
                 # Dispatch through the standard tool handler.
                 # Suppress stdout/stderr from internal tool handlers so
                 # their status prints don't leak into the CLI spinner.
@@ -313,6 +811,8 @@ def _rpc_server_loop(
                 except Exception as exc:
                     logger.error("Tool call failed in sandbox: %s", exc, exc_info=True)
                     result = json.dumps({"error": str(exc)})
+
+                _hermes_codeexec_rpc_post_audit(_hg_rpc_state, result)
 
                 tool_call_counter[0] += 1
                 call_duration = time.monotonic() - call_start
@@ -347,6 +847,7 @@ def execute_code(
     code: str,
     task_id: Optional[str] = None,
     enabled_tools: Optional[List[str]] = None,
+    approved_pending_id: Optional[str] = None,
 ) -> str:
     """
     Run a Python script in a sandboxed child process with RPC access
@@ -357,6 +858,7 @@ def execute_code(
         task_id:       Session task ID for tool isolation (terminal env, etc.).
         enabled_tools: Tool names enabled in the current session. The sandbox
                        gets the intersection with SANDBOX_ALLOWED_TOOLS.
+        approved_pending_id: Pending item id for STEP 18.13 approved replay.
 
     Returns:
         JSON string with execution results.
@@ -368,6 +870,13 @@ def execute_code(
 
     if not code or not code.strip():
         return json.dumps({"error": "No code provided."})
+
+    # --- STEP 18.13 entry governance gate ---
+    _hg_entry_deny, _hg_entry_state = _hermes_codeexec_entry_guard(
+        code, approved_pending_id=approved_pending_id)
+    if _hg_entry_deny is not None:
+        return json.dumps(_hg_entry_deny)
+    # --- END entry gate ---
 
     # Import interrupt event from terminal_tool (cooperative cancellation)
     from tools.terminal_tool import _interrupt_event
@@ -623,7 +1132,9 @@ def execute_code(
             if stderr_text:
                 result["output"] = stdout_text + "\n--- stderr ---\n" + stderr_text
 
-        return json.dumps(result, ensure_ascii=False)
+        _out = json.dumps(result, ensure_ascii=False)
+        _hermes_codeexec_entry_post_audit(_hg_entry_state, _out)
+        return _out
 
     except Exception as exc:
         duration = round(time.monotonic() - exec_start, 2)
@@ -635,12 +1146,14 @@ def execute_code(
             exc,
             exc_info=True,
         )
-        return json.dumps({
+        _out = json.dumps({
             "status": "error",
             "error": str(exc),
             "tool_calls_made": tool_call_counter[0],
             "duration_seconds": duration,
         }, ensure_ascii=False)
+        _hermes_codeexec_entry_post_audit(_hg_entry_state, _out)
+        return _out
 
     finally:
         # Cleanup temp dir and socket
@@ -809,7 +1322,8 @@ registry.register(
     handler=lambda args, **kw: execute_code(
         code=args.get("code", ""),
         task_id=kw.get("task_id"),
-        enabled_tools=kw.get("enabled_tools")),
+        enabled_tools=kw.get("enabled_tools"),
+        approved_pending_id=args.get("approved_pending_id")),
     check_fn=check_sandbox_requirements,
     emoji="🐍",
 )
