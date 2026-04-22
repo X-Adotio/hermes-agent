@@ -53,6 +53,12 @@ _HERMES_GATE_BROWSER_INTERACT_RAW = os.environ.get(
     "HERMES_GATE_TOOL_BROWSER_INTERACT_ENABLED", "").strip().lower()
 _HERMES_GATE_BROWSER_SESSION_RAW = os.environ.get(
     "HERMES_GATE_TOOL_BROWSER_SESSION_ENABLED", "").strip().lower()
+_HERMES_SHADOW_RAW = os.environ.get(
+    "HERMES_GATE_SHADOW_MODE", "").strip().lower()
+
+
+def _hermes_shadow_mode_enabled() -> bool:
+    return _HERMES_SHADOW_RAW in ("1", "true", "yes", "on")
 
 _HERMES_BROWSER_ACTION_TYPES = {
     "read": "hermes.tool.browser.read",
@@ -120,6 +126,47 @@ def _hermes_browser_guard(action_class, audit_ctx, approved_pending_id):
     }
     if not _hermes_browser_gate_enabled(action_class):
         return None, state
+
+    # --- Shadow mode short-circuit ---
+    # Runs gate_check but never enforces: no pending items, no replay
+    # validation, execution always proceeds. Outcome translation is
+    # deferred to _hermes_browser_post_audit (single source of truth).
+    if _hermes_shadow_mode_enabled():
+        try:
+            from tools import _gate as _hg_gate_shadow
+        except Exception as exc:
+            logger.warning(
+                "Hermes browser shadow helpers unavailable (%s); "
+                "fall-through.", exc)
+            return None, state
+        policy_hints = _HERMES_BROWSER_POLICY_HINTS[action_class]
+        summary = "browser.%s %s" % (
+            action_class,
+            audit_ctx.get("url") or audit_ctx.get("ref") or "")
+        try:
+            gd = _hg_gate_shadow.gate_check(
+                action_type, summary, audit_ctx,
+                policy_hints, timeout=1.5)
+        except Exception as exc:
+            gd = {"allowed": False, "decision": "error",
+                  "reason": "gate_exception: %s" % exc.__class__.__name__,
+                  "gate_decision_id": None}
+        raw_decision = gd.get("decision")
+        shadow_decision = {
+            "auto": "auto",
+            "review": "queue",
+            "block": "block",
+        }.get(raw_decision, "error")
+        state["shadow"] = True
+        state["shadow_decision"] = shadow_decision
+        state["gate_id"] = gd.get("gate_decision_id")
+        state["audit_ctx"] = dict(audit_ctx) if audit_ctx else {}
+        state["policy_hints"] = policy_hints
+        state["gate_reason"] = gd.get("reason")
+        state["gate_raw_decision"] = raw_decision
+        return None, state
+    # --- END shadow short-circuit ---
+
     try:
         from tools import _gate as _hg_gate
         from tools import _audit as _hg_audit
@@ -247,18 +294,22 @@ def _hermes_browser_guard(action_class, audit_ctx, approved_pending_id):
 
 
 def _hermes_browser_post_audit(state, result):
-    """Emit post-execution audit only for approved-replay paths.
+    """Emit post-execution audit.
 
-    Immediate_execute / gate_error_failed_open paths already audited
-    up-front in the guard; no generic "executed"/"failed" outcome is
-    emitted (see STEP 18.12 allowed-outcomes list).
+    - Shadow mode: translates state.shadow_decision to a shadow_* outcome
+      and records it regardless of gate verdict. This is the single
+      source of truth for shadow outcome strings.
+    - Enforcing mode: emits approved_then_executed / approved_then_failed
+      only for approved-replay paths. Immediate_execute /
+      gate_error_failed_open paths already audited up-front in the
+      guard; no generic "executed"/"failed" outcome is emitted
+      (see STEP 18.12 allowed-outcomes list).
     """
-    if not state.get("replay_mode"):
-        return
     try:
         from tools._audit import audit_log as _hg_audit_log
     except Exception:
         return
+
     success = False
     err = None
     try:
@@ -269,6 +320,35 @@ def _hermes_browser_post_audit(state, result):
                 err = obj.get("error")
     except Exception:
         pass
+
+    if state.get("shadow"):
+        sd = state.get("shadow_decision", "error")
+        _shadow_map = {
+            "auto": "shadow_would_auto",
+            "queue": "shadow_would_queue",
+            "block": "shadow_would_block",
+            "error": "shadow_gate_error",
+        }
+        outcome = _shadow_map.get(sd, "shadow_gate_error")
+        if not outcome.startswith("shadow_"):
+            outcome = "shadow_" + outcome
+        ctx = dict(state.get("audit_ctx") or {})
+        ctx.update({
+            "action_class": state.get("action_class"),
+            "shadow_decision": sd,
+            "gate_raw_decision": state.get("gate_raw_decision"),
+            "gate_decision_id": state.get("gate_id"),
+            "policy_hints": state.get("policy_hints"),
+            "reason": state.get("gate_reason"),
+            "executed_success": success,
+            "executed_error": err,
+        })
+        _hg_audit_log(state.get("action_type"), outcome,
+                      state.get("gate_id"), ctx)
+        return
+
+    if not state.get("replay_mode"):
+        return
     pid = (state["replay_item"].get("id")
            if state.get("replay_item") else None)
     ctx = {"action_class": state.get("action_class"),
