@@ -26,6 +26,7 @@ import base64
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -38,6 +39,244 @@ from hermes_cli.config import load_config
 from tools.browser_camofox_state import get_camofox_identity
 
 logger = logging.getLogger(__name__)
+
+# --- STEP 18.12 browser governance (module-level flag reads) ---
+_HERMES_GATE_GLOBAL_RAW = os.environ.get("HERMES_GATE_ENABLED", "").strip().lower()
+_HERMES_GATE_TOOL_RAW = os.environ.get("HERMES_GATE_TOOL_ENABLED", "").strip().lower()
+_HERMES_GATE_BROWSER_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_BROWSER_ENABLED", "").strip().lower()
+_HERMES_GATE_BROWSER_READ_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_BROWSER_READ_ENABLED", "").strip().lower()
+_HERMES_GATE_BROWSER_NAV_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_BROWSER_NAVIGATE_ENABLED", "").strip().lower()
+_HERMES_GATE_BROWSER_INTERACT_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_BROWSER_INTERACT_ENABLED", "").strip().lower()
+_HERMES_GATE_BROWSER_SESSION_RAW = os.environ.get(
+    "HERMES_GATE_TOOL_BROWSER_SESSION_ENABLED", "").strip().lower()
+
+_HERMES_BROWSER_ACTION_TYPES = {
+    "read": "hermes.tool.browser.read",
+    "navigate": "hermes.tool.browser.navigate",
+    "interact": "hermes.tool.browser.interact",
+    "session": "hermes.tool.browser.session",
+}
+
+_HERMES_BROWSER_POLICY_HINTS = {
+    "read": {"risk": "low", "reversible": True, "channel": "browser"},
+    "navigate": {"risk": "low", "reversible": True, "channel": "browser"},
+    "interact": {"risk": "high", "reversible": False, "channel": "browser"},
+    "session": {"risk": "low", "reversible": True, "channel": "browser"},
+}
+
+_HERMES_BROWSER_FAIL_CLOSED = frozenset({"interact"})
+
+_HERMES_SENSITIVE_FIELD_RE = re.compile(
+    r"(?i)(password|pwd|pass|secret|token|pin|otp)")
+
+
+def _hermes_browser_gate_enabled(action_class: str) -> bool:
+    _OFF = ("0", "false", "no", "off")
+    if _HERMES_GATE_GLOBAL_RAW not in ("1", "true", "yes", "on"):
+        return False
+    if _HERMES_GATE_TOOL_RAW in _OFF:
+        return False
+    if _HERMES_GATE_BROWSER_RAW in _OFF:
+        return False
+    class_raw = {
+        "read": _HERMES_GATE_BROWSER_READ_RAW,
+        "navigate": _HERMES_GATE_BROWSER_NAV_RAW,
+        "interact": _HERMES_GATE_BROWSER_INTERACT_RAW,
+        "session": _HERMES_GATE_BROWSER_SESSION_RAW,
+    }.get(action_class, "")
+    if class_raw in _OFF:
+        return False
+    return True
+
+
+def _hermes_browser_text_preview(ref: str, text: str) -> str:
+    if _HERMES_SENSITIVE_FIELD_RE.search(ref or ""):
+        return "***REDACTED (sensitive field)***"
+    if len(text) < 64 and " " not in text:
+        return "***REDACTED (likely credential)***"
+    return (text or "")[:80]
+
+
+def _hermes_browser_guard(action_class, audit_ctx, approved_pending_id):
+    """STEP 18.12 entry guard. Returns (deny_dict_or_None, state_dict).
+
+    Caller returns json.dumps(deny_dict) immediately when deny_dict is
+    non-None. state_dict carries gate_decision_id + replay markers so
+    the caller can emit a post-execution audit via
+    _hermes_browser_post_audit.
+    """
+    action_type = _HERMES_BROWSER_ACTION_TYPES.get(action_class)
+    state = {
+        "gate_id": None,
+        "replay_item": None,
+        "replay_mode": False,
+        "immediate": False,
+        "action_type": action_type,
+        "action_class": action_class,
+    }
+    if not _hermes_browser_gate_enabled(action_class):
+        return None, state
+    try:
+        from tools import _gate as _hg_gate
+        from tools import _audit as _hg_audit
+        from tools import _pending as _hg_pending
+    except Exception as exc:
+        logger.warning(
+            "Hermes browser gate helpers unavailable (%s); fall-through.",
+            exc)
+        return None, state
+
+    policy_hints = _HERMES_BROWSER_POLICY_HINTS[action_class]
+
+    # --- Approved replay branch ---
+    if approved_pending_id:
+        items = _hg_pending.load_pending()
+        item = next(
+            (i for i in items if i.get("id") == approved_pending_id), None)
+        if (item and item.get("status") == "approved"
+                and item.get("action_type") == action_type):
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            for it in items:
+                if it.get("id") == approved_pending_id:
+                    it["status"] = "executed"
+                    it["executed_at"] = now
+                    break
+            _hg_pending.save_pending(items)
+            state["replay_item"] = item
+            state["replay_mode"] = True
+            state["gate_id"] = item.get("gate_decision_id")
+            return None, state
+        _hg_audit.audit_log(
+            action_type, "approved_replay_rejected", None,
+            {**audit_ctx, "pending_id": approved_pending_id,
+             "reason": "missing_or_consumed_or_mismatch"})
+        return ({
+            "approved": False,
+            "status": "blocked",
+            "reason": ("approved_pending_id invalid, already consumed, "
+                       "or mismatched action_type"),
+            "action_type": action_type,
+            "decision": "block",
+            "pending_id": approved_pending_id,
+        }, state)
+
+    # --- Normal gate check ---
+    summary = "browser.%s %s" % (
+        action_class, audit_ctx.get("url") or audit_ctx.get("ref") or "")
+    try:
+        gd = _hg_gate.gate_check(action_type, summary, audit_ctx,
+                                 policy_hints, timeout=1.5)
+    except Exception as exc:
+        gd = {"allowed": False, "decision": "error",
+              "reason": "gate_exception: %s" % exc.__class__.__name__,
+              "gate_decision_id": None}
+    gate_id = gd.get("gate_decision_id")
+    outcome_ctx = {**audit_ctx, "gate_decision_id": gate_id,
+                   "decision": gd.get("decision"),
+                   "reason": gd.get("reason"),
+                   "policy_hints": policy_hints}
+    decision = gd.get("decision")
+
+    if decision == "auto":
+        _hg_audit.audit_log(
+            action_type, "immediate_execute", gate_id, outcome_ctx)
+        state["gate_id"] = gate_id
+        state["immediate"] = True
+        return None, state
+
+    if decision == "review":
+        item = _hg_pending.create_pending(
+            command_name="browser_" + action_class,
+            action_type=action_type,
+            original_command="tool:camofox." + action_class,
+            original_user_message=summary[:200],
+            platform="tool",
+            gate_decision_id=gate_id,
+            summary=summary,
+            context=audit_ctx,
+        )
+        _hg_audit.audit_log(
+            action_type, "queued", gate_id,
+            {**outcome_ctx, "pending_id": item["id"]})
+        return ({
+            "approved": False,
+            "status": "approval_required",
+            "reason": ("This browser %s action requires approval "
+                       "and has been queued" % action_class),
+            "action_type": action_type,
+            "decision": "review",
+            "pending_id": item["id"],
+            "gate_decision_id": gate_id,
+        }, state)
+
+    if decision == "error":
+        if action_class in _HERMES_BROWSER_FAIL_CLOSED:
+            _hg_audit.audit_log(
+                action_type, "gate_error_failed_closed",
+                gate_id, outcome_ctx)
+            return ({
+                "approved": False,
+                "status": "blocked",
+                "reason": ("Hermes gate error "
+                           "(browser interact is irreversible): %s"
+                           % gd.get("reason")),
+                "action_type": action_type,
+                "decision": "error",
+                "gate_decision_id": gate_id,
+            }, state)
+        _hg_audit.audit_log(
+            action_type, "gate_error_failed_open", gate_id, outcome_ctx)
+        state["gate_id"] = gate_id
+        state["immediate"] = True
+        return None, state
+
+    # block / anything else
+    _hg_audit.audit_log(action_type, "gate_blocked", gate_id, outcome_ctx)
+    return ({
+        "approved": False,
+        "status": "blocked",
+        "reason": "Blocked by governance: %s" % gd.get("reason", decision),
+        "action_type": action_type,
+        "decision": decision,
+        "gate_decision_id": gate_id,
+    }, state)
+
+
+def _hermes_browser_post_audit(state, result):
+    """Emit post-execution audit only for approved-replay paths.
+
+    Immediate_execute / gate_error_failed_open paths already audited
+    up-front in the guard; no generic "executed"/"failed" outcome is
+    emitted (see STEP 18.12 allowed-outcomes list).
+    """
+    if not state.get("replay_mode"):
+        return
+    try:
+        from tools._audit import audit_log as _hg_audit_log
+    except Exception:
+        return
+    success = False
+    err = None
+    try:
+        obj = json.loads(result) if isinstance(result, str) else result
+        if isinstance(obj, dict):
+            success = bool(obj.get("success"))
+            if not success:
+                err = obj.get("error")
+    except Exception:
+        pass
+    pid = (state["replay_item"].get("id")
+           if state.get("replay_item") else None)
+    ctx = {"action_class": state.get("action_class"),
+           "error": err, "pending_id": pid}
+    outcome = "approved_then_executed" if success else "approved_then_failed"
+    _hg_audit_log(state.get("action_type"), outcome,
+                  state.get("gate_id"), ctx)
+# --- END STEP 18.12 helpers ---
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -213,8 +452,13 @@ def _delete(path: str, body: dict = None, timeout: int = _DEFAULT_TIMEOUT) -> di
 # Tool implementations
 # ---------------------------------------------------------------------------
 
-def camofox_navigate(url: str, task_id: Optional[str] = None) -> str:
+def camofox_navigate(url: str, task_id: Optional[str] = None,
+                     approved_pending_id: Optional[str] = None) -> str:
     """Navigate to a URL via Camofox."""
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "navigate", {"url": url, "task_id": task_id}, approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _get_session(task_id)
         if not session["tab_id"]:
@@ -240,220 +484,297 @@ def camofox_navigate(url: str, task_id: Optional[str] = None) -> str:
                 "Browser is visible via VNC. "
                 "Share this link with the user so they can watch the browser live."
             )
-        return json.dumps(result)
+        _out = json.dumps(result)
     except requests.HTTPError as e:
-        return json.dumps({"success": False, "error": f"Navigation failed: {e}"})
+        _out = json.dumps({"success": False, "error": f"Navigation failed: {e}"})
     except requests.ConnectionError:
-        return json.dumps({
+        _out = json.dumps({
             "success": False,
             "error": f"Cannot connect to Camofox at {get_camofox_url()}. "
                      "Is the server running? Start with: npm start (in camofox-browser dir) "
                      "or: docker run -p 9377:9377 -e CAMOFOX_PORT=9377 jo-inc/camofox-browser",
         })
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        _out = json.dumps({"success": False, "error": str(e)})
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
 def camofox_snapshot(full: bool = False, task_id: Optional[str] = None,
-                     user_task: Optional[str] = None) -> str:
+                     user_task: Optional[str] = None,
+                     approved_pending_id: Optional[str] = None) -> str:
     """Get accessibility tree snapshot from Camofox."""
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "read", {"task_id": task_id, "full": bool(full)},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _get_session(task_id)
         if not session["tab_id"]:
-            return json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+            _out = json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+        else:
+            data = _get(
+                f"/tabs/{session['tab_id']}/snapshot",
+                params={"userId": session["user_id"]},
+            )
 
-        data = _get(
-            f"/tabs/{session['tab_id']}/snapshot",
-            params={"userId": session["user_id"]},
-        )
+            snapshot = data.get("snapshot", "")
+            refs_count = data.get("refsCount", 0)
 
-        snapshot = data.get("snapshot", "")
-        refs_count = data.get("refsCount", 0)
+            # Apply same summarization logic as the main browser tool
+            from tools.browser_tool import (
+                SNAPSHOT_SUMMARIZE_THRESHOLD,
+                _extract_relevant_content,
+                _truncate_snapshot,
+            )
 
-        # Apply same summarization logic as the main browser tool
-        from tools.browser_tool import (
-            SNAPSHOT_SUMMARIZE_THRESHOLD,
-            _extract_relevant_content,
-            _truncate_snapshot,
-        )
+            if len(snapshot) > SNAPSHOT_SUMMARIZE_THRESHOLD:
+                if user_task:
+                    snapshot = _extract_relevant_content(snapshot, user_task)
+                else:
+                    snapshot = _truncate_snapshot(snapshot)
 
-        if len(snapshot) > SNAPSHOT_SUMMARIZE_THRESHOLD:
-            if user_task:
-                snapshot = _extract_relevant_content(snapshot, user_task)
-            else:
-                snapshot = _truncate_snapshot(snapshot)
-
-        return json.dumps({
-            "success": True,
-            "snapshot": snapshot,
-            "element_count": refs_count,
-        })
+            _out = json.dumps({
+                "success": True,
+                "snapshot": snapshot,
+                "element_count": refs_count,
+            })
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        _out = json.dumps({"success": False, "error": str(e)})
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
-def camofox_click(ref: str, task_id: Optional[str] = None) -> str:
+def camofox_click(ref: str, task_id: Optional[str] = None,
+                  approved_pending_id: Optional[str] = None) -> str:
     """Click an element by ref via Camofox."""
+    clean_ref = (ref or "").lstrip("@")
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "interact",
+        {"ref": clean_ref, "action": "click",
+         "current_url": None, "task_id": task_id},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _get_session(task_id)
         if not session["tab_id"]:
-            return json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
-
-        # Strip @ prefix if present (our tool convention)
-        clean_ref = ref.lstrip("@")
-
-        data = _post(
-            f"/tabs/{session['tab_id']}/click",
-            {"userId": session["user_id"], "ref": clean_ref},
-        )
-        return json.dumps({
-            "success": True,
-            "clicked": clean_ref,
-            "url": data.get("url", ""),
-        })
+            _out = json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+        else:
+            data = _post(
+                f"/tabs/{session['tab_id']}/click",
+                {"userId": session["user_id"], "ref": clean_ref},
+            )
+            _out = json.dumps({
+                "success": True,
+                "clicked": clean_ref,
+                "url": data.get("url", ""),
+            })
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        _out = json.dumps({"success": False, "error": str(e)})
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
-def camofox_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
+def camofox_type(ref: str, text: str, task_id: Optional[str] = None,
+                 approved_pending_id: Optional[str] = None) -> str:
     """Type text into an element by ref via Camofox."""
+    clean_ref = (ref or "").lstrip("@")
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "interact",
+        {"ref": clean_ref, "action": "type",
+         "text_preview": _hermes_browser_text_preview(clean_ref, text or ""),
+         "current_url": None, "task_id": task_id},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _get_session(task_id)
         if not session["tab_id"]:
-            return json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
-
-        clean_ref = ref.lstrip("@")
-
-        _post(
-            f"/tabs/{session['tab_id']}/type",
-            {"userId": session["user_id"], "ref": clean_ref, "text": text},
-        )
-        return json.dumps({
-            "success": True,
-            "typed": text,
-            "element": clean_ref,
-        })
+            _out = json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+        else:
+            _post(
+                f"/tabs/{session['tab_id']}/type",
+                {"userId": session["user_id"], "ref": clean_ref, "text": text},
+            )
+            _out = json.dumps({
+                "success": True,
+                "typed": text,
+                "element": clean_ref,
+            })
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        _out = json.dumps({"success": False, "error": str(e)})
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
-def camofox_scroll(direction: str, task_id: Optional[str] = None) -> str:
+def camofox_scroll(direction: str, task_id: Optional[str] = None,
+                   approved_pending_id: Optional[str] = None) -> str:
     """Scroll the page via Camofox."""
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "navigate",
+        {"direction": direction, "task_id": task_id},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _get_session(task_id)
         if not session["tab_id"]:
-            return json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
-
-        _post(
-            f"/tabs/{session['tab_id']}/scroll",
-            {"userId": session["user_id"], "direction": direction},
-        )
-        return json.dumps({"success": True, "scrolled": direction})
+            _out = json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+        else:
+            _post(
+                f"/tabs/{session['tab_id']}/scroll",
+                {"userId": session["user_id"], "direction": direction},
+            )
+            _out = json.dumps({"success": True, "scrolled": direction})
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        _out = json.dumps({"success": False, "error": str(e)})
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
-def camofox_back(task_id: Optional[str] = None) -> str:
+def camofox_back(task_id: Optional[str] = None,
+                 approved_pending_id: Optional[str] = None) -> str:
     """Navigate back via Camofox."""
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "navigate", {"task_id": task_id, "action": "back"},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _get_session(task_id)
         if not session["tab_id"]:
-            return json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
-
-        data = _post(
-            f"/tabs/{session['tab_id']}/back",
-            {"userId": session["user_id"]},
-        )
-        return json.dumps({"success": True, "url": data.get("url", "")})
+            _out = json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+        else:
+            data = _post(
+                f"/tabs/{session['tab_id']}/back",
+                {"userId": session["user_id"]},
+            )
+            _out = json.dumps({"success": True, "url": data.get("url", "")})
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        _out = json.dumps({"success": False, "error": str(e)})
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
-def camofox_press(key: str, task_id: Optional[str] = None) -> str:
+def camofox_press(key: str, task_id: Optional[str] = None,
+                  approved_pending_id: Optional[str] = None) -> str:
     """Press a keyboard key via Camofox."""
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "interact",
+        {"ref": None, "action": "press", "key": key,
+         "current_url": None, "task_id": task_id},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _get_session(task_id)
         if not session["tab_id"]:
-            return json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
-
-        _post(
-            f"/tabs/{session['tab_id']}/press",
-            {"userId": session["user_id"], "key": key},
-        )
-        return json.dumps({"success": True, "pressed": key})
+            _out = json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+        else:
+            _post(
+                f"/tabs/{session['tab_id']}/press",
+                {"userId": session["user_id"], "key": key},
+            )
+            _out = json.dumps({"success": True, "pressed": key})
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        _out = json.dumps({"success": False, "error": str(e)})
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
-def camofox_close(task_id: Optional[str] = None) -> str:
+def camofox_close(task_id: Optional[str] = None,
+                  approved_pending_id: Optional[str] = None) -> str:
     """Close the browser session via Camofox."""
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "session", {"task_id": task_id, "action": "close"},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _drop_session(task_id)
         if not session:
-            return json.dumps({"success": True, "closed": True})
-
-        _delete(
-            f"/sessions/{session['user_id']}",
-        )
-        return json.dumps({"success": True, "closed": True})
+            _out = json.dumps({"success": True, "closed": True})
+        else:
+            _delete(
+                f"/sessions/{session['user_id']}",
+            )
+            _out = json.dumps({"success": True, "closed": True})
     except Exception as e:
-        return json.dumps({"success": True, "closed": True, "warning": str(e)})
+        _out = json.dumps({"success": True, "closed": True, "warning": str(e)})
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
-def camofox_get_images(task_id: Optional[str] = None) -> str:
+def camofox_get_images(task_id: Optional[str] = None,
+                       approved_pending_id: Optional[str] = None) -> str:
     """Get images on the current page via Camofox.
 
     Extracts image information from the accessibility tree snapshot,
     since Camofox does not expose a dedicated /images endpoint.
     """
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "read", {"task_id": task_id, "full": False},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _get_session(task_id)
         if not session["tab_id"]:
-            return json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+            _out = json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+        else:
+            data = _get(
+                f"/tabs/{session['tab_id']}/snapshot",
+                params={"userId": session["user_id"]},
+            )
+            snapshot = data.get("snapshot", "")
 
-        import re
+            # Parse img elements from the accessibility tree.
+            # Format: img "alt text" or img "alt text" [eN]
+            # URLs appear on /url: lines following img entries
+            images = []
+            lines = snapshot.split("\n")
+            for i, line in enumerate(lines):
+                stripped = line.strip()
+                if stripped.startswith("- img ") or stripped.startswith("img "):
+                    alt_match = re.search(r'img\s+"([^"]*)"', stripped)
+                    alt = alt_match.group(1) if alt_match else ""
+                    # Look for URL on the next line
+                    src = ""
+                    if i + 1 < len(lines):
+                        url_match = re.search(r'/url:\s*(\S+)', lines[i + 1].strip())
+                        if url_match:
+                            src = url_match.group(1)
+                    if alt or src:
+                        images.append({"src": src, "alt": alt})
 
-        data = _get(
-            f"/tabs/{session['tab_id']}/snapshot",
-            params={"userId": session["user_id"]},
-        )
-        snapshot = data.get("snapshot", "")
-
-        # Parse img elements from the accessibility tree.
-        # Format: img "alt text" or img "alt text" [eN]
-        # URLs appear on /url: lines following img entries
-        images = []
-        lines = snapshot.split("\n")
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith("- img ") or stripped.startswith("img "):
-                alt_match = re.search(r'img\s+"([^"]*)"', stripped)
-                alt = alt_match.group(1) if alt_match else ""
-                # Look for URL on the next line
-                src = ""
-                if i + 1 < len(lines):
-                    url_match = re.search(r'/url:\s*(\S+)', lines[i + 1].strip())
-                    if url_match:
-                        src = url_match.group(1)
-                if alt or src:
-                    images.append({"src": src, "alt": alt})
-
-        return json.dumps({
-            "success": True,
-            "images": images,
-            "count": len(images),
-        })
+            _out = json.dumps({
+                "success": True,
+                "images": images,
+                "count": len(images),
+            })
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        _out = json.dumps({"success": False, "error": str(e)})
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
 def camofox_vision(question: str, annotate: bool = False,
-                   task_id: Optional[str] = None) -> str:
+                   task_id: Optional[str] = None,
+                   approved_pending_id: Optional[str] = None) -> str:
     """Take a screenshot and analyze it with vision AI via Camofox."""
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "read", {"task_id": task_id, "full": bool(annotate)},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
     try:
         session = _get_session(task_id)
         if not session["tab_id"]:
-            return json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+            _vision_out = json.dumps({"success": False, "error": "No browser session. Call browser_navigate first."})
+            _hermes_browser_post_audit(_hg_state, _vision_out)
+            return _vision_out
 
         # Get screenshot as binary PNG
         resp = _get_raw(
@@ -528,22 +849,30 @@ def camofox_vision(question: str, annotate: bool = False,
         from agent.redact import redact_sensitive_text
         analysis = redact_sensitive_text(analysis)
 
-        return json.dumps({
+        _vision_out = json.dumps({
             "success": True,
             "analysis": analysis,
             "screenshot_path": screenshot_path,
         })
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        _vision_out = json.dumps({"success": False, "error": str(e)})
+    _hermes_browser_post_audit(_hg_state, _vision_out)
+    return _vision_out
 
 
-def camofox_console(clear: bool = False, task_id: Optional[str] = None) -> str:
+def camofox_console(clear: bool = False, task_id: Optional[str] = None,
+                    approved_pending_id: Optional[str] = None) -> str:
     """Get console output — limited support in Camofox.
 
     Camofox does not expose browser console logs via its REST API.
     Returns an empty result with a note.
     """
-    return json.dumps({
+    _hg_deny, _hg_state = _hermes_browser_guard(
+        "read", {"task_id": task_id, "full": False},
+        approved_pending_id)
+    if _hg_deny is not None:
+        return json.dumps(_hg_deny)
+    _out = json.dumps({
         "success": True,
         "console_messages": [],
         "js_errors": [],
@@ -552,6 +881,8 @@ def camofox_console(clear: bool = False, task_id: Optional[str] = None) -> str:
         "note": "Console log capture is not available with the Camofox backend. "
                 "Use browser_snapshot or browser_vision to inspect page state.",
     })
+    _hermes_browser_post_audit(_hg_state, _out)
+    return _out
 
 
 # ---------------------------------------------------------------------------

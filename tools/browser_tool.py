@@ -1110,7 +1110,7 @@ def _truncate_snapshot(snapshot_text: str, max_chars: int = 8000) -> str:
 # Browser Tool Functions
 # ============================================================================
 
-def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
+def browser_navigate(url: str, task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """
     Navigate to a URL in the browser.
     
@@ -1155,6 +1155,8 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
     # Camofox backend — delegate after safety checks pass
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_navigate
+        if approved_pending_id:
+            return camofox_navigate(url, task_id, approved_pending_id=approved_pending_id)
         return camofox_navigate(url, task_id)
 
     effective_task_id = task_id or "default"
@@ -1234,21 +1236,24 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
 def browser_snapshot(
     full: bool = False,
     task_id: Optional[str] = None,
-    user_task: Optional[str] = None
+    user_task: Optional[str] = None,
+    approved_pending_id: Optional[str] = None,
 ) -> str:
     """
     Get a text-based snapshot of the current page's accessibility tree.
-    
+
     Args:
         full: If True, return complete snapshot. If False, return compact view.
         task_id: Task identifier for session isolation
         user_task: The user's current task (for task-aware extraction)
-        
+
     Returns:
         JSON string with page snapshot
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_snapshot
+        if approved_pending_id:
+            return camofox_snapshot(full, task_id, user_task, approved_pending_id=approved_pending_id)
         return camofox_snapshot(full, task_id, user_task)
 
     effective_task_id = task_id or "default"
@@ -1285,19 +1290,21 @@ def browser_snapshot(
         }, ensure_ascii=False)
 
 
-def browser_click(ref: str, task_id: Optional[str] = None) -> str:
+def browser_click(ref: str, task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """
     Click on an element.
-    
+
     Args:
         ref: Element reference (e.g., "@e5")
         task_id: Task identifier for session isolation
-        
+
     Returns:
         JSON string with click result
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_click
+        if approved_pending_id:
+            return camofox_click(ref, task_id, approved_pending_id=approved_pending_id)
         return camofox_click(ref, task_id)
 
     effective_task_id = task_id or "default"
@@ -1320,20 +1327,22 @@ def browser_click(ref: str, task_id: Optional[str] = None) -> str:
         }, ensure_ascii=False)
 
 
-def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
+def browser_type(ref: str, text: str, task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """
     Type text into an input field.
-    
+
     Args:
         ref: Element reference (e.g., "@e3")
         text: Text to type
         task_id: Task identifier for session isolation
-        
+
     Returns:
         JSON string with type result
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_type
+        if approved_pending_id:
+            return camofox_type(ref, text, task_id, approved_pending_id=approved_pending_id)
         return camofox_type(ref, text, task_id)
 
     effective_task_id = task_id or "default"
@@ -1358,19 +1367,21 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
         }, ensure_ascii=False)
 
 
-def browser_scroll(direction: str, task_id: Optional[str] = None) -> str:
+def browser_scroll(direction: str, task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """
     Scroll the page.
-    
+
     Args:
         direction: "up" or "down"
         task_id: Task identifier for session isolation
-        
+
     Returns:
         JSON string with scroll result
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_scroll
+        if approved_pending_id:
+            return camofox_scroll(direction, task_id, approved_pending_id=approved_pending_id)
         return camofox_scroll(direction, task_id)
 
     effective_task_id = task_id or "default"
@@ -1396,18 +1407,20 @@ def browser_scroll(direction: str, task_id: Optional[str] = None) -> str:
         }, ensure_ascii=False)
 
 
-def browser_back(task_id: Optional[str] = None) -> str:
+def browser_back(task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """
     Navigate back in browser history.
-    
+
     Args:
         task_id: Task identifier for session isolation
-        
+
     Returns:
         JSON string with navigation result
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_back
+        if approved_pending_id:
+            return camofox_back(task_id, approved_pending_id=approved_pending_id)
         return camofox_back(task_id)
 
     effective_task_id = task_id or "default"
@@ -1426,19 +1439,21 @@ def browser_back(task_id: Optional[str] = None) -> str:
         }, ensure_ascii=False)
 
 
-def browser_press(key: str, task_id: Optional[str] = None) -> str:
+def browser_press(key: str, task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """
     Press a keyboard key.
-    
+
     Args:
         key: Key to press (e.g., "Enter", "Tab")
         task_id: Task identifier for session isolation
-        
+
     Returns:
         JSON string with key press result
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_press
+        if approved_pending_id:
+            return camofox_press(key, task_id, approved_pending_id=approved_pending_id)
         return camofox_press(key, task_id)
 
     effective_task_id = task_id or "default"
@@ -1456,7 +1471,7 @@ def browser_press(key: str, task_id: Optional[str] = None) -> str:
         }, ensure_ascii=False)
 
 
-def browser_close(task_id: Optional[str] = None) -> str:
+def browser_close(task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """
     Close the browser session.
 
@@ -1468,6 +1483,8 @@ def browser_close(task_id: Optional[str] = None) -> str:
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_close
+        if approved_pending_id:
+            return camofox_close(task_id, approved_pending_id=approved_pending_id)
         return camofox_close(task_id)
 
     effective_task_id = task_id or "default"
@@ -1485,21 +1502,23 @@ def browser_close(task_id: Optional[str] = None) -> str:
     return json.dumps(response, ensure_ascii=False)
 
 
-def browser_console(clear: bool = False, task_id: Optional[str] = None) -> str:
+def browser_console(clear: bool = False, task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """Get browser console messages and JavaScript errors.
-    
+
     Returns both console output (log/warn/error/info from the page's JS)
     and uncaught exceptions (crashes, unhandled promise rejections).
-    
+
     Args:
         clear: If True, clear the message/error buffers after reading
         task_id: Task identifier for session isolation
-        
+
     Returns:
         JSON string with console messages and JS errors
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_console
+        if approved_pending_id:
+            return camofox_console(clear, task_id, approved_pending_id=approved_pending_id)
         return camofox_console(clear, task_id)
 
     effective_task_id = task_id or "default"
@@ -1586,18 +1605,20 @@ def _maybe_stop_recording(task_id: str):
         _recording_sessions.discard(task_id)
 
 
-def browser_get_images(task_id: Optional[str] = None) -> str:
+def browser_get_images(task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """
     Get all images on the current page.
-    
+
     Args:
         task_id: Task identifier for session isolation
-        
+
     Returns:
         JSON string with list of images (src and alt)
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_get_images
+        if approved_pending_id:
+            return camofox_get_images(task_id, approved_pending_id=approved_pending_id)
         return camofox_get_images(task_id)
 
     effective_task_id = task_id or "default"
@@ -1644,7 +1665,7 @@ def browser_get_images(task_id: Optional[str] = None) -> str:
         }, ensure_ascii=False)
 
 
-def browser_vision(question: str, annotate: bool = False, task_id: Optional[str] = None) -> str:
+def browser_vision(question: str, annotate: bool = False, task_id: Optional[str] = None, approved_pending_id: Optional[str] = None) -> str:
     """
     Take a screenshot of the current page and analyze it with vision AI.
     
@@ -1666,6 +1687,8 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
     """
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_vision
+        if approved_pending_id:
+            return camofox_vision(question, annotate, task_id, approved_pending_id=approved_pending_id)
         return camofox_vision(question, annotate, task_id)
 
     import base64
